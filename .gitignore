@@ -1,0 +1,16 @@
+# ESP-IDF build output
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+managed_components/
+dependencies.lock
+.cache/
+
+# Local credentials
+firmware/main/app_secrets.h
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
