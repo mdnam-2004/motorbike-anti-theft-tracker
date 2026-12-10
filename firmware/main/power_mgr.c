@@ -579,7 +579,7 @@ static void power_task(void *arg) {
   bool validated = false;
 
   if (OTA_BUTTON_GPIO >= 0) {
-    const gpio_config_t io = {.pin_bit_mask = 1ULL << OTA_BUTTON_GPIO,
+    const gpio_config_t io = {.pin_bit_mask = 1ULL << (OTA_BUTTON_GPIO & 63), /* & 63: no shift warning when -1 */
                               .mode = GPIO_MODE_INPUT,
                               .pull_up_en = GPIO_PULLUP_ENABLE};
     gpio_config(&io);

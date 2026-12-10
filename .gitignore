@@ -14,3 +14,7 @@ firmware/main/app_secrets.h
 .idea/
 .DS_Store
 Thumbs.db
+
+# Host unit tests
+firmware/test/host/build/
+__pycache__/

@@ -19,6 +19,9 @@ parked life in deep sleep to protect the vehicle battery.
 - **Entry delay** filters single impacts and lets the owner wake the unit and present the card.
 - **Response**: ignition cut relay (fail-safe NC contact), 12 V siren, SMS with Google Maps link,
   voice call, MQTT status every 10 s while in alarm.
+- **Store-and-forward**: arm, disarm, alarm and tip-over events are queued in flash (NVS, 32 records)
+  while there is no LTE coverage and published oldest-first when the connection returns; a failed
+  alarm SMS is retried every 60 s.
 - **Remote control**: retained MQTT commands with sequence numbers, so a sleeping device
   executes each command exactly once when it wakes.
 - **Low power**: ESP32 deep sleep, modem DTR sleep (network kept), GPS backup mode,
@@ -102,9 +105,12 @@ motorbike-anti-theft-tracker/
 │   │   ├── lis3dsh/          accelerometer, motion detection, wake-up state machine
 │   │   ├── modem_a7682s/     AT command layer: SMS, voice, MQTT, DTR sleep
 │   │   └── rc522/            RFID reader
+│   ├── test/host/            host unit tests (FSM, event queue), no ESP32 needed
 │   ├── partitions.csv        dual OTA partition table (4 MB flash)
 │   └── sdkconfig.defaults
-└── dashboard/index.html      single-file web dashboard (Leaflet + MQTT.js)
+├── dashboard/index.html      single-file web dashboard (Leaflet + MQTT.js)
+├── tools/sim_device.py       MQTT device simulator for testing the dashboard
+└── docs/                     wiring, hardware test plan
 ```
 
 ## Build and flash
@@ -121,6 +127,18 @@ idf.py -p <PORT> erase-flash flash monitor        # erase once: custom partition
 
 Later updates can be flashed over WiFi (see OTA below).
 
+## Testing without hardware
+
+```bash
+make -C firmware/test/host                      # FSM transition table, event ring buffer
+mosquitto -c ws.conf                            # local broker with a websockets listener
+python tools/sim_device.py --broker localhost   # simulated device: arm, alarm, coverage loss
+```
+
+Open the dashboard, set the broker to `ws://localhost:9001` (or your websockets port), device
+`tracker-demo`, PIN `1234`. The simulator publishes simulated data only. Hardware tests are in
+[docs/test-plan.md](docs/test-plan.md); wiring is in [docs/wiring.md](docs/wiring.md).
+
 ## Configuration
 
 | Setting | File | Notes |
@@ -136,6 +154,7 @@ Later updates can be flashed over WiFi (see OTA below).
 | Topic | Direction | Payload |
 |---|---|---|
 | `status` | device → web, retained | `{"state","cause","ign","fix","lat","lon","spd","sats","csq","pwr","nw","fw",...}` |
+| `event` | device → web, QoS 1 | `{"id","ts","type":"ARM\|DISARM\|ALARM\|FALL","cause","pos","lat","lon"}`, queued while offline |
 | `cmd` | web → device, retained | `{"seq":<ms>,"cmd":"ARM\|DISARM\|LOCATE\|FIND\|SLEEP\|OTA","pin":"<pin>"}` |
 
 **SMS commands** (authorized numbers only): `LOCATE`, `ARM <pin>`, `DISARM <pin>`, `FIND`.

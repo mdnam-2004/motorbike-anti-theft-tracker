@@ -20,7 +20,7 @@
 #endif
 #endif
 
-#define FW_VERSION "1.3.4"
+#define FW_VERSION "1.4.0"
 
 /* ============================ Secrets (defaults) ===================== */
 #ifndef PHONE_NUMBER_PRIMARY
@@ -179,6 +179,8 @@
 #define MQTT_BROKER_URI "tcp://broker.emqx.io:1883"
 #define MQTT_TOPIC_STATUS "tracker/" MQTT_DEVICE_ID "/status"
 #define MQTT_TOPIC_CMD "tracker/" MQTT_DEVICE_ID "/cmd"
+/* Security events (arm/disarm/alarm/tip-over), queued in NVS while offline */
+#define MQTT_TOPIC_EVENT "tracker/" MQTT_DEVICE_ID "/event"
 #define MQTT_PERIOD_IDLE_S 300  /* Awake, normal: report every 5 min */
 #define MQTT_PERIOD_ALARM_S 10  /* ALARM / after theft: every 10 s for tracking */
 #define MQTT_KEEPALIVE_S 120
