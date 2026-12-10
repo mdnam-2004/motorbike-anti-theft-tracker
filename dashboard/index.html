@@ -272,7 +272,7 @@ function render() {
   $("vIgn").textContent = last.ign ? "On" : "Off";
   $("vGps").textContent = last.fix ? `Fixed · ${last.sats} satellites` : "No fix";
   $("vSpd").textContent = last.fix ? `${Number(last.spd).toFixed(1)} km/h` : "–";
-  $("vCsq").textContent = csqText(last.csq);
+  $("vCsq").textContent = csqText(last.csq) + (last.evq > 0 ? ` · ${last.evq} event(s) queued` : "");
   $("vPwr").textContent = last.pwr === "sleep" ? "Asleep" : `Awake (${WAKE_TEXT[last.wk] || "–"})`;
   $("vBat").textContent = last.vb ? `${(last.vb / 1000).toFixed(2)} V` : "Not fitted";
   $("vFw").textContent = last.fw || "–";
@@ -449,6 +449,25 @@ function onStatus(m, retained) {
   render();
 }
 
+/* Security events (store-and-forward): delivered at least once, possibly late */
+const EVT_TEXT = { ARM: "Armed", DISARM: "Disarmed", ALARM: "ALARM", FALL: "Vehicle tipped over" };
+let seenEvt = store.get("evtSeen", []);
+function onEvent(e) {
+  if (!e || !e.id || !e.type) return;
+  const key = `${e.id}:${e.ts}:${e.type}`;           // ids restart after a flash erase: add ts
+  if (seenEvt.includes(key)) return;                  // Duplicate after a QoS 1 retry
+  seenEvt = seenEvt.concat(key).slice(-100); store.set("evtSeen", seenEvt);
+  let txt = "Event: " + (EVT_TEXT[e.type] || e.type) + (e.type === "ALARM" ? " · " + (CAUSE_TEXT[e.cause] || e.cause) : "");
+  if (e.pos) txt += ` · ${Number(e.lat).toFixed(5)}, ${Number(e.lon).toFixed(5)}` + (e.pos === 2 ? " (last known)" : "");
+  const lateS = e.ts > 0 ? Math.round(Date.now() / 1000 - e.ts) : 0;
+  if (lateS > 60) {
+    txt += ` · delivered ${Math.round(lateS / 60) || 1} min late, happened at ` +
+           new Date(e.ts * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+  logEvent(txt);
+  if (lateS > 60 && e.type === "ALARM") { notifyAlarm(e.cause); toast("Delayed alarm received (device was out of coverage)"); }
+}
+
 function connect() {
   if (client) { client.end(true); client = null; }
   setPill($("brokerPill"), "warn", "Connecting to broker…");
@@ -459,6 +478,7 @@ function connect() {
   client.on("connect", () => {
     setPill($("brokerPill"), "ok", "Broker connected");
     client.subscribe(topic("status"), { qos: 1 });
+    client.subscribe(topic("event"), { qos: 1 });
   });
   client.on("reconnect", () => setPill($("brokerPill"), "warn", "Reconnecting…"));
   client.on("offline", () => setPill($("brokerPill"), "bad", "Broker disconnected"));
@@ -466,7 +486,8 @@ function connect() {
   client.on("message", (t, payload, packet) => {
     let m;
     try { m = JSON.parse(payload.toString()); } catch { return; }
-    if (m && m.state) onStatus(m, !!packet.retain);
+    if (t.endsWith("/event")) onEvent(m);
+    else if (m && m.state) onStatus(m, !!packet.retain);
   });
 }
 

@@ -15,6 +15,7 @@
 #include "app_config.h"
 #include "power_mgr.h"
 #include "ota_mgr.h"
+#include "evt_queue.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -38,6 +39,9 @@ static const char *TAG = "ALARM";
 #define ALARM_QUEUE_LEN    16
 #define NOTIFY_QUEUE_LEN   8
 #define NET_RETRY_MS       60000   /* Retry every 60 s when the network is lost while awake */
+#define SMS_RETRY_MS       60000   /* Retry a failed alarm SMS every 60 s */
+#define SMS_RETRY_MAX      10      /* ... at most this many times (~10 min) */
+#define EVT_FLUSH_PER_LOOP 4       /* Queued events published per 1 s loop */
 
 /* Requests for notify_task */
 typedef enum {
@@ -75,6 +79,9 @@ static volatile bool        s_fallen       = false;           /* Vehicle current
 static volatile int         s_geo_dist     = -1;              /* Distance from parking spot (m), -1 = unknown */
 static volatile bool        s_geo_tripped  = false;           /* Geofence alarm already raised for this arming */
 static char                 s_caller[24];                     /* Last caller number */
+static char                 s_sms_retry[160];                 /* Alarm SMS that failed (no network), "" = none */
+static int                  s_sms_tries    = 0;
+static int64_t              s_sms_last_try = 0;
 static volatile int64_t     s_last_call_us = 0;
 
 static const uint8_t s_auth_uids[][4] = RFID_AUTH_UIDS;
@@ -86,6 +93,13 @@ static const char *cause_text(fsm_event_t cause)
     if (cause == FSM_EVT_IGNITION_ON) return "Khoa dien bi bat";
     if (cause == FSM_EVT_GEOFENCE)    return "Xe bi di chuyen khoi cho do";
     return "Xe bi rung/dat";
+}
+
+static evt_cause_t evt_cause_of(fsm_event_t cause)
+{
+    if (cause == FSM_EVT_IGNITION_ON) return EVT_CAUSE_IGNITION;
+    if (cause == FSM_EVT_GEOFENCE)    return EVT_CAUSE_MOVED;
+    return EVT_CAUSE_MOTION;
 }
 
 /* Great-circle distance between two GPS points (m), haversine */
@@ -153,6 +167,7 @@ static void on_state_change(fsm_state_t prev, fsm_state_t now, fsm_event_t evt)
         esp_timer_start_once(s_siren_timer, (uint64_t)ALARM_SIREN_DURATION_MS * 1000);
         s_abort_call = false;
         power_persist_state(now, true);         /* Stay armed and cut after a power loss */
+        evt_queue_add(EVT_TYPE_ALARM, evt_cause_of(evt));
         notify(NOTIFY_ALARM, now, evt, 0);
         break;
 
@@ -171,6 +186,7 @@ static void on_state_change(fsm_state_t prev, fsm_state_t now, fsm_event_t evt)
         power_park_clear();
         power_upright_clear();
         power_persist_state(now, false);
+        evt_queue_add(EVT_TYPE_DISARM, EVT_CAUSE_NONE);
         notify(NOTIFY_STATUS, now, evt, 0);
         break;
 
@@ -193,6 +209,7 @@ static void on_state_change(fsm_state_t prev, fsm_state_t now, fsm_event_t evt)
             else              ESP_LOGI(TAG, "Armed");
             if (ignition_is_on()) ESP_LOGW(TAG, "Armed while ignition is ON");
             power_persist_state(now, false);
+            evt_queue_add(EVT_TYPE_ARM, EVT_CAUSE_NONE);
         }
         actuator_status_led_set(STATUS_LED_ON);
         /* arg = 1: also send an "auto-armed" SMS */
@@ -334,7 +351,8 @@ static void build_status_json(char *buf, size_t len, fsm_state_t state, uint32_t
                       (unsigned long)power_last_sleep_s(), power_button_disabled() ? "true" : "false",
                       power_ign_wake_disabled() ? "true" : "false", (unsigned long)modem_reboot_count());
 
-    if (n < (int)len) n += snprintf(buf + n, len - n, ",\"fall\":%s", s_fallen ? "true" : "false");
+    if (n < (int)len) n += snprintf(buf + n, len - n, ",\"fall\":%s,\"evq\":%u",
+                                    s_fallen ? "true" : "false", (unsigned)evt_queue_count());
     double plat, plon;
     if (n < (int)len && power_park_get(&plat, &plon))
         n += snprintf(buf + n, len - n, ",\"pk\":[%.6f,%.6f],\"dist\":%d", plat, plon, s_geo_dist);
@@ -371,6 +389,15 @@ static void publish_status_ex(fsm_state_t state, uint32_t sleep_s)
     }
 }
 static void publish_status(fsm_state_t state) { publish_status_ex(state, 0); }
+
+/* Queued security event -> tracker/<id>/event (QoS 1, not retained) */
+static bool publish_event(const char *json)
+{
+    if (!modem_mqtt_is_connected()) return false;
+    if (modem_mqtt_publish_ex(MQTT_TOPIC_EVENT, json, 1, false) != ESP_OK) return false;
+    ESP_LOGI(TAG, "MQTT event -> %s", json);
+    return true;
+}
 
 /* -------------------- Web commands -------------------- */
 
@@ -663,11 +690,23 @@ static void call_and_hangup(const char *number)
     modem_hangup();
 }
 
-static void send_sms_all(const char *sms)
+/* Returns false if the SMS to the primary number failed (e.g. no network) */
+static bool send_sms_all(const char *sms)
 {
-    if (PHONE_NUMBER_PRIMARY[0]) modem_send_sms(PHONE_NUMBER_PRIMARY, sms);
+    bool ok = true;
+    if (PHONE_NUMBER_PRIMARY[0]) ok = modem_send_sms(PHONE_NUMBER_PRIMARY, sms) == ESP_OK;
     else ESP_LOGW(TAG, "PHONE_NUMBER_PRIMARY not set, skipping SMS/call");
     if (PHONE_NUMBER_SECONDARY[0]) modem_send_sms(PHONE_NUMBER_SECONDARY, sms);
+    return ok;
+}
+
+/* Keep an alarm SMS that could not be sent and retry it from notify_task */
+static void sms_retry_set(const char *sms)
+{
+    strlcpy(s_sms_retry, sms, sizeof(s_sms_retry));
+    s_sms_tries = 0;
+    s_sms_last_try = esp_timer_get_time();
+    ESP_LOGW(TAG, "Alarm SMS failed, will retry every %d s", SMS_RETRY_MS / 1000);
 }
 
 static void handle_alarm(const notify_req_t *req)
@@ -693,7 +732,8 @@ static void handle_alarm(const notify_req_t *req)
         snprintf(sms, sizeof(sms), "CANH BAO CHONG TROM! %s. Chua co vi tri GPS.", cause_text(req->cause));
         s_need_pos_sms = true;
     }
-    send_sms_all(sms);
+    if (!send_sms_all(sms)) sms_retry_set(sms);
+    else s_sms_retry[0] = '\0';
 
     /* 3. Voice call */
     call_and_hangup(PHONE_NUMBER_PRIMARY);
@@ -754,6 +794,7 @@ static void notify_task(void *arg)
                 reply_to(s_caller);
                 break;
             case NOTIFY_FALL: {
+                evt_queue_add(EVT_TYPE_FALL, EVT_CAUSE_NONE);
                 char sms[160], body[128];
                 build_reply(body, sizeof(body));
                 snprintf(sms, sizeof(sms), "WARNING: VEHICLE TIPPED OVER! %s", body + 9);  /* strip "TRACKER: " */
@@ -802,6 +843,23 @@ static void notify_task(void *arg)
             s_need_pos_sms = false;
         }
 
+        /* Alarm SMS that failed while out of coverage: retry */
+        if (s_sms_retry[0] && now - s_sms_last_try >= (int64_t)SMS_RETRY_MS * 1000) {
+            s_sms_last_try = now;
+            if (send_sms_all(s_sms_retry)) {
+                ESP_LOGI(TAG, "Alarm SMS delivered on retry %d", s_sms_tries + 1);
+                s_sms_retry[0] = '\0';
+            } else if (++s_sms_tries >= SMS_RETRY_MAX) {
+                ESP_LOGE(TAG, "Alarm SMS dropped after %d retries (event kept in MQTT queue)", SMS_RETRY_MAX);
+                s_sms_retry[0] = '\0';
+            }
+        }
+
+        /* Store-and-forward: deliver events queued while the network was down */
+        if (connected && evt_queue_count()) {
+            if (evt_queue_flush(publish_event, EVT_FLUSH_PER_LOOP) > 0) last_pub = esp_timer_get_time();
+        }
+
         if (!connected) {
             if (now - last_try >= (int64_t)NET_RETRY_MS * 1000) {
                 last_try = now;
@@ -832,6 +890,7 @@ void alarm_task_start(fsm_state_t initial, bool latched)
     ESP_ERROR_CHECK(esp_timer_create(&siren, &s_siren_timer));
     ESP_ERROR_CHECK(esp_timer_create(&verify, &s_verify_timer));
 
+    evt_queue_init();
     fsm_init();
     if (initial != FSM_STATE_DISARMED) fsm_restore(initial);
     if (initial == FSM_STATE_ARMED) actuator_status_led_set(STATUS_LED_ON);
